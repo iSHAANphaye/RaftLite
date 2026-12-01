@@ -115,8 +115,12 @@ func (n *RaftNode) replicateToPeer(peerID string, isHeartbeat bool) {
 	} else {
 		// Fast Log Conflict Backtracking (§TICKET-RL-007)
 		n.handleConflictBacktrackLocked(peerID, resp)
-		// Immediately retry replication
-		go n.replicateToPeer(peerID, false)
+		// Immediately retry replication unless node is shutting down
+		select {
+		case <-n.stopCh:
+		default:
+			go n.replicateToPeer(peerID, false)
+		}
 	}
 }
 
@@ -196,15 +200,17 @@ func (n *RaftNode) HandleAppendEntries(req *raftlitev1.AppendEntriesRequest) (*r
 		}
 	}
 
-	// 5. Update commitIndex (§5.3)
+	// 5. Update commitIndex (§5.3): min(leaderCommit, index of last new entry)
+	lastNewIndex := req.PrevLogIndex + uint64(len(req.Entries))
 	if req.LeaderCommit > n.state.commitIndex {
-		newLastIndex, _ := n.state.lastLogIndexAndTermLocked()
-		if req.LeaderCommit < newLastIndex {
-			n.state.commitIndex = req.LeaderCommit
-		} else {
-			n.state.commitIndex = newLastIndex
+		targetCommit := req.LeaderCommit
+		if lastNewIndex < targetCommit {
+			targetCommit = lastNewIndex
 		}
-		n.notifyApply()
+		if targetCommit > n.state.commitIndex {
+			n.state.commitIndex = targetCommit
+			n.notifyApply()
+		}
 	}
 
 	newMatchIndex, _ := n.state.lastLogIndexAndTermLocked()

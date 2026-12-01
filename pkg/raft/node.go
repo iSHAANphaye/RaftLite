@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	raftlitev1 "github.com/raftlite/proto/raftlite/v1"
@@ -169,15 +168,16 @@ func (n *RaftNode) ReadIndex(ctx context.Context) (uint64, error) {
 	}
 
 	majority := (len(peers)+1)/2 + 1
-	var votes int32 = 1
-	var wg sync.WaitGroup
+	votes := 1
+	resCh := make(chan bool, len(peers))
 
 	for _, peerID := range peers {
-		wg.Add(1)
 		go func(p string) {
-			defer wg.Done()
 			n.state.mu.RLock()
-			prevIndex := n.state.nextIndex[p] - 1
+			var prevIndex uint64
+			if nextIdx := n.state.nextIndex[p]; nextIdx > 0 {
+				prevIndex = nextIdx - 1
+			}
 			var prevTerm uint64
 			if prevIndex > 0 && prevIndex < uint64(len(n.state.log)) {
 				prevTerm = n.state.log[prevIndex].Term
@@ -193,18 +193,49 @@ func (n *RaftNode) ReadIndex(ctx context.Context) (uint64, error) {
 			n.state.mu.RUnlock()
 
 			resp, err := n.transport.SendAppendEntries(ctx, p, req)
-			if err == nil && resp != nil && resp.Success {
-				atomic.AddInt32(&votes, 1)
+			if err != nil || resp == nil {
+				resCh <- false
+				return
 			}
+			if resp.Term > currentTerm {
+				n.state.mu.Lock()
+				if resp.Term > n.state.currentTerm {
+					n.state.currentTerm = resp.Term
+					n.state.role = RoleFollower
+					n.state.votedFor = ""
+					_ = n.state.persistMetaLocked()
+					n.resetElectionTimerLocked()
+				}
+				n.state.mu.Unlock()
+				resCh <- false
+				return
+			}
+			resCh <- resp.Success
 		}(peerID)
 	}
 
-	wg.Wait()
-	if int(votes) < majority {
-		return 0, errors.New("failed to acquire quorum heartbeat for read index")
+	remaining := len(peers)
+	for remaining > 0 {
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-n.stopCh:
+			return 0, errors.New("raft node stopped")
+		case ok := <-resCh:
+			remaining--
+			if ok {
+				votes++
+				if votes >= majority {
+					return readIndex, nil
+				}
+			}
+			if votes+remaining < majority {
+				return 0, errors.New("failed to acquire quorum heartbeat for read index")
+			}
+		}
 	}
 
-	return readIndex, nil
+	return 0, errors.New("failed to acquire quorum heartbeat for read index")
 }
 
 // GetLeaderHint returns current known leader ID or address.
